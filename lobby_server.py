@@ -1,61 +1,78 @@
 """
 =============================================================================
- AshZ — Matchmaking & Lobby Server (WebSocket)
+ AshZ — Matchmaking & Lobby Server (aiohttp HTTP + WebSocket)
 =============================================================================
-Ce serveur gère la liste des parties en ligne, les codes de salons privés,
-le Quick Play (Recherche Rapide) et le routage des joueurs vers les hôtes de jeu.
-
-Pour lancer le serveur localement ou sur un VPS (Linux / Windows) :
-  pip install websockets
-  python lobby_server.py
+Serveur tout-en-un optimisé pour Render.com, Railway et VPS.
+Gère les health-checks HTTP de Render et le matchmaking WebSocket de AshZ.
 =============================================================================
 """
 
-import asyncio
+import os
 import json
 import logging
+from aiohttp import web, WSMsgType
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
-
-PORT = int(os.environ.get('PORT', 9080))
-HOST = "0.0.0.0"
 
 active_games = {}
 connected_clients = {}
 next_peer_id = 2
 
-async def handle_client(websocket):
+async def health_check(request):
+    return web.Response(
+        text=json.dumps({
+            "status": "online",
+            "service": "AshZ Lobby Server",
+            "active_games": len(active_games),
+            "connected_players": len(connected_clients)
+        }),
+        content_type="application/json"
+    )
+
+async def websocket_handler(request):
     global next_peer_id
+    ws = web.WebSocketResponse()
+    
+    # If standard browser / Render health check GET without WS upgrade
+    if not ws.can_prepare(request):
+        return await health_check(request)
+        
+    await ws.prepare(request)
+
     peer_id = next_peer_id
     next_peer_id += 1
-    
-    client_ip = websocket.remote_address[0]
-    connected_clients[websocket] = {"id": peer_id, "ip": client_ip, "hosted_game": None}
-    logging.info(f"🟢 Nouveau joueur connecté: Peer #{peer_id} depuis {client_ip}")
+    client_ip = request.remote or "unknown"
+    connected_clients[ws] = {"id": peer_id, "ip": client_ip, "hosted_game": None}
+    logging.info(f"🟢 Joueur connecté au Lobby: Peer #{peer_id} depuis {client_ip}")
 
     try:
-        async for message in websocket:
-            try:
-                if isinstance(message, str):
-                    data = json.loads(message)
-                    await process_json_command(websocket, peer_id, client_ip, data)
-            except Exception as e:
-                logging.error(f"Erreur traitement message de #{peer_id}: {e}")
-
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    data = json.loads(msg.data)
+                    await process_json_command(ws, peer_id, client_ip, data)
+                except Exception as e:
+                    logging.error(f"Erreur parsing JSON de #{peer_id}: {e}")
+            elif msg.type == WSMsgType.BINARY:
+                pass
+            elif msg.type == WSMsgType.ERROR:
+                logging.warning(f"Erreur WS #{peer_id}: {ws.exception()}")
     except Exception as e:
-        logging.warning(f"Connexion fermée avec #{peer_id}: {e}")
+        logging.warning(f"Déconnexion joueur #{peer_id}: {e}")
     finally:
-        client_info = connected_clients.get(websocket)
+        client_info = connected_clients.get(ws)
         if client_info and client_info["hosted_game"]:
             game_name = client_info["hosted_game"]
             if game_name in active_games:
                 del active_games[game_name]
                 logging.info(f"🗑️ Partie '{game_name}' supprimée (hôte déconnecté).")
-        if websocket in connected_clients:
-            del connected_clients[websocket]
+        if ws in connected_clients:
+            del connected_clients[ws]
         logging.info(f"🔴 Joueur #{peer_id} déconnecté. Total connectés: {len(connected_clients)}")
 
-async def process_json_command(websocket, peer_id, client_ip, data):
+    return ws
+
+async def process_json_command(ws, peer_id, client_ip, data):
     cmd = data.get("cmd")
     
     if cmd == "register_game":
@@ -73,12 +90,12 @@ async def process_json_command(websocket, peer_id, client_ip, data):
             "password": password,
             "max_players": max_players,
             "current_players": 1,
-            "ws": websocket
+            "ws": ws
         }
-        connected_clients[websocket]["hosted_game"] = game_name
+        connected_clients[ws]["hosted_game"] = game_name
         logging.info(f"🎮 Partie enregistrée: '{game_name}' par #{peer_id} (Map: {map_path}, MDP: {'Oui' if password else 'Non'})")
         
-        await websocket.send(json.dumps({
+        await ws.send_str(json.dumps({
             "event": "game_registered",
             "game_name": game_name,
             "host_id": peer_id
@@ -93,7 +110,7 @@ async def process_json_command(websocket, peer_id, client_ip, data):
                 "has_pwd": g["has_password"],
                 "players": f"{g['current_players']}/{g['max_players']}"
             })
-        await websocket.send(json.dumps({
+        await ws.send_str(json.dumps({
             "event": "game_list",
             "games": games_list
         }))
@@ -107,14 +124,14 @@ async def process_json_command(websocket, peer_id, client_ip, data):
                 
         if found_game:
             logging.info(f"⚡ Quick Match: #{peer_id} rejoint '{found_game['host_id']}'")
-            await websocket.send(json.dumps({
+            await ws.send_str(json.dumps({
                 "event": "match_found",
                 "host_ip": found_game["host_ip"],
                 "game_port": found_game["game_port"],
                 "map_path": found_game["map_path"]
             }))
         else:
-            await websocket.send(json.dumps({
+            await ws.send_str(json.dumps({
                 "event": "no_match_found"
             }))
 
@@ -122,7 +139,7 @@ async def process_json_command(websocket, peer_id, client_ip, data):
         target_name = data.get("game_name", "")
         if target_name in active_games:
             g = active_games[target_name]
-            await websocket.send(json.dumps({
+            await ws.send_str(json.dumps({
                 "event": "match_found",
                 "host_ip": g["host_ip"],
                 "game_port": g["game_port"],
@@ -130,24 +147,18 @@ async def process_json_command(websocket, peer_id, client_ip, data):
                 "has_password": g["has_password"]
             }))
         else:
-            await websocket.send(json.dumps({
+            await ws.send_str(json.dumps({
                 "event": "game_not_found"
             }))
 
-async def main():
-    try:
-        import websockets
-    except ImportError:
-        print("Installation du module websockets...")
-        import subprocess, sys
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "websockets"])
-        import websockets
-
-    logging.info(f"🚀 AshZ Matchmaking Lobby Server démarré sur {HOST}:{PORT}")
-    logging.info(f"👉 En attente des connexions des joueurs AshZ...")
-    
-    async with websockets.serve(handle_client, HOST, PORT):
-        await asyncio.Future()
+def create_app():
+    app = web.Application()
+    app.router.add_get("/", websocket_handler)
+    app.router.add_get("/healthz", health_check)
+    return app
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    port = int(os.environ.get("PORT", 9080))
+    logging.info(f"🚀 AshZ Lobby Server démarré sur le port {port} (Compatible Render.com)")
+    app = create_app()
+    web.run_app(app, host="0.0.0.0", port=port)
